@@ -11,7 +11,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 const PACKET_COUNT: usize = 10_000_000;
 
 fn make_hot_path_packets(session_id: [u8; 10]) -> (Vec<u8>, Vec<(usize, usize)>) {
-    let mut buffer = Vec::with_capacity(PACKET_COUNT * 64);
+    let mut buffer = Vec::with_capacity(PACKET_COUNT * 40);
     let mut ranges = Vec::with_capacity(PACKET_COUNT);
 
     let msg1 = b"AAPL0000";
@@ -48,6 +48,27 @@ fn make_hot_path_packets(session_id: [u8; 10]) -> (Vec<u8>, Vec<(usize, usize)>)
 fn bench_hot_path(buffer: &[u8], ranges: &[(usize, usize)]) {
     let mut session = Session::new();
     let mut messages_seen = 0u64;
+    let mut checksum = 0u64;
+
+    // Warm up caches, branch predictor, and allocator state before timing.
+    for &(start_idx, end_idx) in ranges {
+        let packet = &buffer[start_idx..end_idx];
+        let Some((header, body)) = parse_header(black_box(packet)) else {
+            continue;
+        };
+        let status = session.on_packet(&header);
+        if matches!(status, PacketStatus::InOrder | PacketStatus::Gap { .. }) {
+            parse_messages(body, header.message_count, |msg| {
+                black_box(&msg);
+                checksum = checksum.wrapping_add(u64::from(header.message_count));
+                messages_seen += 1;
+            });
+        }
+    }
+
+    session = Session::new();
+    messages_seen = 0;
+    checksum = 0;
 
     let start = Instant::now();
     for &(start_idx, end_idx) in ranges {
@@ -59,19 +80,23 @@ fn bench_hot_path(buffer: &[u8], ranges: &[(usize, usize)]) {
         let status = session.on_packet(&header);
         if matches!(status, PacketStatus::InOrder | PacketStatus::Gap { .. }) {
             parse_messages(body, header.message_count, |msg| {
-                black_box(msg);
+                black_box(&msg);
+                checksum = checksum.wrapping_add(u64::from(header.message_count));
                 messages_seen += 1;
             });
         }
     }
     let elapsed = start.elapsed();
 
-    black_box(messages_seen);
+    black_box((messages_seen, checksum));
+    let total_ns = elapsed.as_nanos() as f64;
+    let packets = ranges.len() as f64;
 
     println!(
-        "hot path: {} packets, {messages_seen} messages in {elapsed:.3?} ({:.1} ns/packet)",
+        "hot path: {} packets, {messages_seen} messages in {elapsed:.3?} ({:.2} ns/packet, {:.2} ns/msg)",
         ranges.len(),
-        elapsed.as_secs_f64() * 1e9 / f64::from(u32::try_from(ranges.len()).unwrap()),
+        total_ns / packets,
+        total_ns / (messages_seen.max(1) as f64),
     );
 }
 
